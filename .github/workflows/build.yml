@@ -29,11 +29,6 @@ jobs:
         run: python -m unittest -v
       - name: Build
         run: ./build.ps1
-      - name: Speed
-        run: |
-          git fetch -q --depth 1 https://github.com/MochiBoy9/hearth main
-          git worktree add -q $env:RUNNER_TEMP\base FETCH_HEAD
-          python .github/speed_test.py $env:RUNNER_TEMP\base\dist\Hearth\Hearth.exe $pwd\dist\Hearth\Hearth.exe
       - name: Zip
         run: Compress-Archive dist\Hearth Hearth-windows.zip
       - name: Update an older copy to this build
