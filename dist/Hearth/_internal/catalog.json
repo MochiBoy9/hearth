@@ -1,5 +1,0 @@
-[
- {"title": "Qwen3.8 27B, 3-bit", "ref": "incu6us/qwen3.8-gsq:27b-iq3_s", "size_gb": 12.7, "why": "The best choice for coding on a 16 GB card. Careful and accurate, and it reads images. Keep the context at 48K or less.", "tested": "Tested on an RTX 5070 Ti: 47 tokens/s at 40K context, and it solved most coding tasks completely."},
- {"title": "gpt-oss 20B", "ref": "gpt-oss:20b", "size_gb": 13.8, "why": "The quick one. Good for simple jobs and questions, less reliable on long tasks.", "tested": "Tested on an RTX 5070 Ti: 91 tokens/s at 64K context."},
- {"title": "Qwen3.6 35B-A3B, 3-bit", "ref": "hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ3_XXS", "size_gb": 14.1, "why": "A fast mixture-of-experts model aimed at coding agents. Not tested with Hearth yet.", "tested": ""}
-]

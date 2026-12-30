@@ -14,10 +14,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import tools as T
-from extensions import RULESETS, Extensions, read_json
+from extensions import RULESETS, Extensions, MetaCache, read_json
 from mcp_client import McpError, McpServer
 from models import Downloads
 from providers import Cancel, LMStudio, Ollama, ProviderError, calls_from_text, discover, gpu_memory_gb
+from updates import Updater
 
 MODES = ("default", "acceptEdits", "plan", "bypassPermissions")
 CHARS_PER_TOKEN = 3.6
@@ -100,6 +101,8 @@ class Hub:
         self.dir = self.home / ".hearth" / "sessions"
         self.lock = threading.Lock()
         self.downloads = Downloads(self)
+        self.updates = Updater(self)
+        self.cache, self.warming = MetaCache(self.home / ".hearth" / "cache.json"), None
 
     @property
     def internet(self):
@@ -108,13 +111,36 @@ class Hub:
         return v if v in ("on", "smart", "off") else "smart"
 
     def refresh(self):
-        self.models, self.status = discover(self.providers)
+        card = None
         if self.gpu is None:
-            self.gpu = gpu_memory_gb() or 0
+            def look():
+                self.gpu = gpu_memory_gb() or 0
+            card = threading.Thread(target=look, daemon=True)
+            card.start()
+        self.models, self.status = discover(self.providers)
+        if card:
+            card.join()
         for m in self.models:
             # the desktop and a working context need about 2.5 GB on top of the model file
             m["fits"] = m["size_gb"] + 2.5 <= self.gpu * 1.074 if self.gpu and m["size_gb"] else None
         return self.models
+
+    def warm_up(self):
+        """Do the slow first look at models and plugins while the window is still opening."""
+        def look():
+            self.refresh()
+            Extensions(self.home / "Hearth", self.config, self.home, self.cache)
+
+        self.warming = threading.Thread(target=look, daemon=True)
+        self.warming.start()
+
+    def first_look(self):
+        """The models, from the early look if there was one."""
+        warming, self.warming = self.warming, None
+        if warming:
+            warming.join()
+        else:
+            self.refresh()
 
     def emit(self, session_id, kind, **data):
         event = {"session": session_id, "type": kind, **data}
@@ -177,6 +203,7 @@ class Hub:
         (self.dir / f"{sid}.json").unlink(missing_ok=True)
 
     def close(self):
+        self.updates.close()
         for s in list(self.sessions.values()):
             s.close()
 
@@ -195,7 +222,7 @@ class Session:
         self.extra_dirs |= set((hub.config.get("project_dirs") or {}).get(str(self.cwd)) or [])
         self.servers, self.server_status = {}, {}
         self.started_hooks, self.extra_context = False, []
-        self.ext = Extensions(self.cwd, hub.config, hub.home)
+        self.ext = Extensions(self.cwd, hub.config, hub.home, hub.cache)
         self.lock = threading.RLock()
         m = hub.pick_default()
         if m:

@@ -299,15 +299,17 @@ function hello() {
 const startOllama = guard(async e => { const b = e.currentTarget; b.disabled = true; b.textContent = "Starting…"; try { Object.assign(BOOT, await api("start_ollama")); } finally { b.disabled = false; b.textContent = "Start Ollama"; } if (!S.model && BOOT.models.length) await fresh(S.cwd); else { health(); hello(); } });
 
 /* ---------- live events ---------- */
-let raf = 0;
+let raf = 0, painted = 0, cost = 0;
+// about ten times a second, and less often when a long answer takes longer to draw, to leave the processor to the model
+function soon() { if (!raf) raf = setTimeout(() => requestAnimationFrame(paint), Math.max(0, painted + Math.max(100, cost * 10) - performance.now())); }
 function paint() {
-  raf = 0; if (!LIVE) return;
+  raf = 0; if (!LIVE) return; const t0 = performance.now();
   if (LIVE.think) { if (!LIVE.t) LIVE.t = thinkStep("", 0, true); LIVE.t.text.textContent = LIVE.think; LIVE.t.text.scrollTop = 1e9; }
   if (LIVE.text.trim()) {
     if (!LIVE.el) { if (LIVE.t) { LIVE.t.running = false; } closeGroup(); LIVE.el = add(el("div", {class: "md"})); }
     LIVE.el.innerHTML = md(LIVE.text);
   }
-  down();
+  down(); painted = performance.now(); cost = painted - t0;
 }
 function dropLive() {
   if (!LIVE) return; LIVE.el && LIVE.el.remove();
@@ -317,7 +319,7 @@ function dropLive() {
 const on = {
   user(e) { S.title = e.title; S.messages.push(e.message); stick = true; dropLive(); drawMessage(e.message); title(); sessions(); },
   begin(e) { if (!e.agent) { dropLive(); LIVE = {text: "", think: ""}; } },
-  delta(e) { tokens++; if (e.agent || !LIVE) return; LIVE[e.part] += e.text; if (!raf) raf = requestAnimationFrame(paint); },
+  delta(e) { tokens++; if (e.agent || !LIVE) return; LIVE[e.part] += e.text; soon(); },
   message(e) { if (e.agent) return; dropLive(); S.messages.push(e.message); drawMessage(e.message); },
   tool(e) {
     if (!e.agent) return void toolStep(e.call, true);
@@ -346,6 +348,7 @@ const on = {
 const everywhere = {
   downloads(e) { BOOT.downloads = e.items; dl(); if ($("modal").open && TAB === "Get models") drawDownloads(); },
   async models(e) { BOOT.models = e.models; BOOT.providers = e.providers; health(); toast("Model installed"); if (S && !S.model) await fresh(S.cwd); if ($("modal").open && TAB === "Models") settings(TAB); },
+  update(e) { BOOT.update = e.update; update(); if ($("modal").open && TAB === "Updates") settings(TAB); },
   open_folder: guard(e => fresh(e.folder))
 };
 function listen() {
@@ -383,7 +386,7 @@ function tick() {
   if (!S) return;
   $("tps").textContent = S.busy && !S.pending.length ? `${span((Date.now() - started) / 1000)}${tokens ? ", " + tokens + " tokens" : ""}` : S.stats && S.stats.tps ? S.stats.tps + " tokens/s" : "";
 }
-setInterval(tick, 500);
+setInterval(() => { if (S && S.busy) tick(); }, 1000);
 function dl() {
   const r = BOOT.downloads.filter(d => d.state === "running"), t = r.reduce((a, d) => a + d.total, 0);
   $("dl").textContent = r.length ? (t ? Math.floor(100 * r.reduce((a, d) => a + d.done, 0) / t) + "%" : "…") : "";
@@ -393,6 +396,12 @@ function health() {
   $("health").className = okay ? "" : "off"; $("health").replaceChildren(el("i", {}), okay ? [o.ok && "Ollama", l.ok && "LM Studio"].filter(Boolean).join(" and ") + " running" : "Start Ollama");
 }
 $("health").onclick = e => (BOOT.providers.ollama || {}).ok || (BOOT.providers.lmstudio || {}).ok ? settings("Models") : startOllama({currentTarget: $("health")});
+const UPDATE = {available: u => "Update to " + u.latest, downloading: u => `Updating… ${u.pct}%`, ready: () => "Restart to update", installing: () => "Restarting…"};
+function update() {
+  const u = BOOT.update, label = u && (UPDATE[u.state] || (u.state === "error" && u.latest && UPDATE.available));
+  $("update").hidden = !label; if (label) $("update").replaceChildren(icon("down"), label(u));
+}
+$("update").onclick = () => settings("Updates");
 const all = () => { title(); status(); todos(); ask(); health(); dl(); };
 async function put(key, value) { const st = await api("set", {key, value}); S = {...st, messages: S.messages, busy: S.busy}; all(); hello(); }
 const cycle = guard(() => { const o = ["default", "acceptEdits", "plan"]; return put("mode", o[(o.indexOf(S.mode) + 1) % 3]); });
@@ -672,6 +681,18 @@ const VIEWS = {
     ...S.mcp.map(m => el("div", {class: "card"}, el("div", {class: "t"}, el("b", {}, m.name), el("span", {class: "tag"}, m.source), sw(m.on, () => put("trust", m.key), m.name)), el("small", {}, m.what), m.status ? el("small", {class: m.status.startsWith("failed") ? "bad" : "ok"}, m.status + (m.tools.length ? `, ${m.tools.length} tools` : "")) : null)), S.mcp.length ? null : p("None found."), p("Hearth reads Claude Code's servers, .mcp.json in the project, and .hearth/mcp.json in your user folder.")],
   Hooks: () => [h2("Hooks"), p("Hooks run commands by themselves at set moments. They stay off until you allow them here, and switch off again if they change."),
     ...S.hooks.map(g => el("div", {class: "card"}, el("div", {class: "t"}, el("b", {}, g.source), el("span", {class: "tag"}, plural(g.items.length, "hook")), sw(g.on, () => put("trust", g.key), g.source)), el("details", {}, el("summary", {class: "dim"}, "Show commands"), g.items.map(i => el("small", {}, `${i.event} ${i.matcher}: ${i.command.slice(0, 240)}`))))), S.hooks.length ? null : p("None found.")],
+  Updates() {
+    const u = BOOT.update, waiting = ["available", "ready", "error"].includes(u.state) && u.latest;
+    return [h2("Updates"), p(`This is Hearth ${u.version}. New versions come from Hearth's page on GitHub.`),
+      u.error ? el("div", {class: "oops"}, u.error) : null,
+      u.latest ? el("div", {class: "card"}, el("div", {class: "t"}, el("b", {}, "Hearth " + u.latest),
+        u.installed ? el("button", {class: "btn small", disabled: !waiting, onclick: guard(async () => { BOOT.update = await api("update_begin"); update(); settings(TAB); })}, waiting && u.state !== "ready" ? "Update and restart" : UPDATE[u.state](u))
+          : el("a", {class: "btn small", href: u.page, target: "_blank", rel: "noopener"}, "Open on GitHub")),
+        el("small", {style: "white-space:pre-wrap"}, u.notes)) : null,
+      u.latest && !u.installed ? p("This copy runs from source. Update it with git pull.") : null,
+      el("button", {class: "btn", onclick: guard(async () => { BOOT.update = await api("update_check"); update(); settings(TAB); if (!BOOT.update.latest) toast("No newer version found"); })}, "Check now"),
+      h3("Automatic checks"), el("div", {class: "card"}, el("div", {class: "t"}, el("b", {}, "Look for new versions"), sw(u.auto, async () => { BOOT.update = await api("update_auto", {on: !u.auto}); }, "Look for new versions")), el("small", {}, "When Hearth starts and twice a day. Nothing is installed until you click."))];
+  },
   Help: () => [h2("Help"), h3("Keys"), ...[["Enter", "Send. Shift+Enter adds a line"], ["Shift+Tab", "Change the mode"], ["Esc", "Stop, or deny a request"], ["1 to 4", "Answer a request"], ["Ctrl+N", "New session"], ["Ctrl+comma", "Settings"], ["@", "Mention a file"], ["Drop or paste", "Add files and images"]].map(([a, b]) => el("div", {class: "card"}, el("div", {class: "t"}, el("b", {}, a), el("span", {class: "dim"}, b)))),
     h3("Commands"), ...S.commands.filter(c => c.source === "built-in").map(c => el("div", {class: "card"}, el("div", {class: "t"}, el("b", {}, "/" + c.name), el("span", {class: "dim"}, c.desc))))]
 };
@@ -688,7 +709,7 @@ $("modal").addEventListener("close", () => { document.body.append($("toast")); i
 /* ---------- start ---------- */
 (async () => {
   try {
-    Object.assign(BOOT, await api("boot")); listen();
+    Object.assign(BOOT, await api("boot")); listen(); update();
     const go = decodeURIComponent(location.hash.slice(1)); history.replaceState(null, "", location.pathname + location.search);
     const small = matchMedia("(max-width:820px)"), fold = () => document.body.classList.toggle("noside", small.matches);
     small.addEventListener("change", fold); fold();
