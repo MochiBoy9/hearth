@@ -17,7 +17,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "2.1.0"  # a new number on the main branch makes GitHub publish a release
+VERSION = "2.1.1"  # a new number on the main branch makes GitHub publish a release
 REPO = "MochiBoy9/hearth"
 ASSET = "Hearth-windows.zip"
 PAGE = f"https://github.com/{REPO}/releases/latest"

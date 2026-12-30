@@ -20,6 +20,8 @@ does anything that matters.
 - **Internet.** Web search and page reading, with a switch for how often it asks.
 - **Works with Claude Code files.** `CLAUDE.md`, plugins, skills, commands, agents, hooks, MCP servers and permission rules
   are read from where Claude Code keeps them.
+- **Keeps going.** When the context fills up, a reply breaks off or the model stops halfway, Hearth summarizes, tries again or
+  asks it to carry on, so you do not have to type "continue".
 - **Made for small context sizes.** A usage meter, automatic summaries, limits on tool output, and stricter guidance for
   smaller models.
 

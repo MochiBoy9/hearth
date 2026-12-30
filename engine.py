@@ -37,6 +37,8 @@ How to work
 open and save, so do not paste the content again. For a file made by a command, or one that already exists, call SendFile.
 - When you need something you are not allowed to do yet, just try it: the user is asked and can say yes. For files in \
 another folder, call RequestFolder.
+- Keep going until the task is finished. Do not end your turn by announcing a step: take it. Stop only when you are done \
+or need an answer from the user.
 - Say plainly what you did and whether you checked it. If tests fail or you skipped something, say so.
 - Keep answers short. Use Markdown. Refer to code as path:line."""
 
@@ -68,6 +70,18 @@ BUILTIN_COMMANDS = {
     "rules": "Choose or edit rulesets", "skills": "Show skills", "agents": "Show subagents", "mcp": "Manage MCP servers",
     "hooks": "Manage hooks", "plugins": "Manage plugins", "permissions": "Show permission rules",
     "memory": "Show the CLAUDE.md files in use"}
+
+
+RETRY_WAITS = (0, 2, 5, 10, 20)  # seconds. A crashed model needs a moment to load again
+HOPELESS = re.compile(r"HTTP 40[134]|not found|does not support|system memory|out of memory", re.I)
+TOO_LONG = re.compile(r"context.{0,40}(length|size|window|limit|exceed|overflow|full)|exceed.{0,40}context|too many tokens"
+                      r"|prompt.{0,20}too long", re.I)
+# "Now let me edit the file." announces something. "Let me know if ..." and "I will wait" do not.
+ANNOUNCES = re.compile(r"^(?:(?:ok(?:ay)?|now|next|then|first|great|good|perfect|alright|so)\b[,:!.]?\s*){0,3}"
+                       r"(?:let me|let's|let us|i'll|i’ll|i will|i'm going to|i’m going to|i am going to|i need to|"
+                       r"i should|time to)\b", re.I)
+WAITS = re.compile(r"\b(let me know|let us know|if you|when you|once you|whenever you|unless you|your (?:ok|answer|reply|"
+                   r"approval|confirmation|input|decision)|wait|be here|remember|keep (?:that|this|it) in mind)\b", re.I)
 
 
 def est(text):
@@ -216,6 +230,7 @@ class Session:
         self.messages, self.todos, self.read_files, self.checkpoints = [], [], {}, []
         self.mode, self.think = "default", hub.config.get("think", "default")
         self.model, self.ctx, self.used, self.last_stats = None, 32768, 0, None
+        self.scale, self.refused = 1.0, False  # real tokens per estimated token, and whether the user said no in this turn
         self.cancel, self.busy, self.closed = Cancel(), False, False
         self.pending, self.session_allow, self.known_urls = {}, set(), set()
         self.inbox, self.turn_files, self.extra_dirs = [], {}, set()
@@ -230,7 +245,7 @@ class Session:
 
     # -- settings --------------------------------------------------------
     def set_model(self, m):
-        self.model = m
+        self.model, self.scale = m, 1.0
         saved = (self.hub.config.get("ctx") or {}).get(f"{m['provider']}/{m['name']}")
         top = m["max_ctx"] or 32768
         loaded = (m["loaded"] or {}).get("ctx")
@@ -622,6 +637,7 @@ class Session:
         a = self.ask_user(ask)
         choice = (a or {}).get("choice", "no")
         if choice == "no":
+            self.refused = True
             note = (a or {}).get("text", "").strip()
             raise T.ToolError("The user refused this." + (f" They said: {note}" if note else " Ask what they want instead."))
         if choice in ("session", "project") and ask["folder"]:
@@ -661,12 +677,14 @@ class Session:
         a = self.ask_user({"kind": "question", "question": str(args.get("question", "")),
                            "options": [str(o) for o in args.get("options") or []][:6]})
         if not a:
+            self.refused = True
             raise T.ToolError("The user did not answer.")
         return f"The user answered: {a.get('text', '')}", {"summary": str(a.get("text", ""))}
 
     def _exit_plan(self, args, call):
         a = self.ask_user({"kind": "plan", "plan": str(args.get("plan", ""))})
         if not a or a.get("choice") == "no":
+            self.refused = True
             note = (a or {}).get("text", "").strip()
             return "The user wants to keep planning." + (f" They said: {note}" if note else ""), {"summary": "Keep planning"}
         self.mode = "acceptEdits" if a["choice"] == "session" else "default"
@@ -696,6 +714,7 @@ class Session:
         choice = (a or {}).get("choice", "no")
         if choice == "no":
             note = (a or {}).get("text", "").strip()
+            self.refused = True
             raise T.ToolError("The user refused access." + (f" They said: {note}" if note else ""))
         self.extra_dirs.add(str(p))
         if choice == "project":
@@ -736,50 +755,102 @@ class Session:
 
     # -- the loop --------------------------------------------------------
     def loop(self, messages, system, agent=None, agent_id=None):
-        """Talk to the model until it stops calling tools. Returns (final text, tool calls made)."""
+        """Talk to the model until the work is done. Returns (final text, tool calls made).
+
+        Local models often stop halfway: the context fills up, a reply breaks off, or they say what comes next without
+        doing it. Those cases are picked up here, so that nobody has to type "continue". Every such attempt is counted,
+        and the counters only start over when the model gets something done.
+        """
         provider = self.hub.providers[self.model["provider"]]
-        count, repeats, last_sig, stop_hook_used, empty, failures = 0, 0, None, False, 0, 0
-        limit = 60 if agent else 200
+        count, repeats, last_sig, last_text, stop_hook_used = 0, 0, None, None, False
+        failures = cuts = nudges = 0
+        summarized, wrapping_up, floor = False, False, 0
+        seen = {}  # how often each call gave the same result since the last change to a file
+        limit = 100 if agent else 1000
         while True:
             if agent is None:
                 system = "\n\n".join(text for _, text in self.system_parts())
-            specs = self.tool_specs(agent) if self.model["tools"] else []
-            if self._too_full(messages, system, specs):
-                self.compact(messages, auto=True, agent_id=agent_id)
+            specs = self.tool_specs(agent) if self.model["tools"] and not wrapping_up else []
+            if self._too_full(messages, system, specs) and self._estimate(messages, system, specs) > floor:
+                summarized = self.compact(messages, auto=True, agent_id=agent_id) or summarized
+                if self.cancel.is_set():
+                    return "", count
+                # where even the summary is a tight fit, wait until something was added before doing it again
+                floor = self._estimate(messages, system, specs) + self.ctx * 0.1
+            guess = self._estimate(messages, system, specs)
             try:
-                msg, stats = self._reply(provider, [{"role": "system", "content": system}] + messages, specs, agent_id)
+                # thinking is what usually eats the room, so do without it if that keeps happening
+                msg, stats = self._reply(provider, [{"role": "system", "content": system}] + messages, specs, agent_id,
+                                         "off" if cuts > 1 else self.think)
                 failures = 0
             except ProviderError as e:
-                # local models sometimes write a broken tool call, which Ollama reports as a server error
-                if failures < 2 and re.search(r"HTTP 500|pars|tool call", str(e)) and not self.cancel.is_set():
-                    failures += 1
-                    self.emit("notice", text="The model's reply was malformed, trying again", agent=agent_id)
-                    continue
-                raise
+                if self.cancel.is_set():
+                    return "", count
+                if TOO_LONG.search(str(e)) and cuts < 3:
+                    cuts += 1
+                    if self.compact(messages, auto=True, agent_id=agent_id):
+                        summarized, floor = True, self._estimate(messages, system, specs) + self.ctx * 0.1
+                        continue
+                if TOO_LONG.search(str(e)):
+                    raise ProviderError("This does not fit in the model's context, even after summarizing. Choose a larger "
+                                        f"context, or share less at once. ({e})") from e
+                if failures >= len(RETRY_WAITS) or HOPELESS.search(str(e)):
+                    raise
+                self.emit("notice", text="The model's reply broke off, trying again", agent=agent_id)
+                self._pause(RETRY_WAITS[failures])
+                failures += 1
+                continue
+            if "</think>" in msg["content"]:  # thoughts that ended up in the answer
+                msg["content"] = msg["content"].rsplit("</think>", 1)[1].lstrip()
             if not msg["tool_calls"]:
-                msg["content"], msg["tool_calls"] = calls_from_text(msg["content"])
+                msg["content"], msg["tool_calls"] = calls_from_text(msg["content"], specs)
+                if not msg["content"].strip() and not msg["tool_calls"]:  # some put the call in their thoughts
+                    msg["tool_calls"] = calls_from_text(msg["thinking"], specs)[1]
             if stats:
-                messages_used = stats["prompt"] + stats["output"]
+                if stats["prompt"] > guess:  # code has more tokens per letter than text, so learn from the real number
+                    self.scale = min(2.5, max(self.scale, self.scale * stats["prompt"] / guess))
                 if agent is None:
-                    self.used, self.last_stats = messages_used, stats
+                    self.used, self.last_stats = stats["prompt"] + stats["output"], stats
                     self.emit("usage", used=self.used, ctx=self.ctx, stats=stats)
             stopped = self.cancel.is_set()
+            cut = not stopped and bool(stats) and stats.get("reason") == "length"
             if stopped:
                 msg["tool_calls"] = []
+            elif cut:  # a call that was cut in half cannot be run
+                msg["tool_calls"] = [c for c in msg["tool_calls"] if "_invalid_json" not in c["args"]]
             if msg["content"].strip() or msg["tool_calls"]:
                 messages.append({k: v for k, v in msg.items() if v or k in ("role", "content")})
             self.emit("message", message=_for_ui(msg), agent=agent_id)
             if stopped:
                 return msg["content"], count
             if not msg["tool_calls"]:
-                if stats and stats.get("reason") == "length" and not msg["content"].strip():
-                    raise ProviderError("The model ran out of context while thinking. Use a larger context or /compact.")
-                if agent is None and self._take_inbox(messages):
+                if cut:
+                    cuts += 1
+                    if cuts > 3:
+                        raise ProviderError("The model keeps running out of context. Use a larger context, or ask for a "
+                                            "smaller step.")
+                    summarized = self.compact(messages, auto=True, agent_id=agent_id) or summarized
+                    if self.cancel.is_set():
+                        return msg["content"], count
+                    floor = self._estimate(messages, system, specs) + self.ctx * 0.1
+                    self._push(messages, "Your last reply was cut off because the context was full. Carry on from where it "
+                                         "stopped. Keep replies short, and write big files in several smaller steps.")
                     continue
-                if not msg["content"].strip() and empty < 2:
-                    empty += 1  # thinking models sometimes stop without an answer
-                    messages.append({"role": "user", "content": "[Hearth] Your reply was empty. Continue with the task, "
-                                                                "or give your final answer.", "hidden": True})
+                if agent is None and self._take_inbox(messages):
+                    nudges = 0
+                    continue
+                why = "" if wrapping_up else self._stopped_early(msg["content"], specs, count, agent)
+                if not why and summarized and specs and count and not self.refused:
+                    # small models lose the thread in a summary, so compare with the request once before ending
+                    summarized, asked = False, next((m["request"] for m in messages if m.get("request")), "")
+                    why = "Before you end: the conversation was summarized on the way, so compare your work with the request." + (
+                        f"\n\nThe request was:\n{T.shorten(asked, 3000)}\n\n" if asked else " ") + \
+                        "If anything is missing or unchecked, do it now with tool calls. If all of it is done, give your final answer."
+                if why and nudges < (2 if msg["content"].strip() else 4):
+                    nudges += 1
+                    if msg["content"].strip():
+                        self.emit("notice", text="Hearth asked the model to check that the work is finished", agent=agent_id)
+                    self._push(messages, why)
                     continue
                 if agent is None and not stop_hook_used:
                     h = self.ext.run_hooks("Stop", self._hook_payload(stop_hook_active=False))
@@ -787,23 +858,33 @@ class Session:
                         stop_hook_used = True
                         messages.append({"role": "user", "content": f"[Stop hook] {h['block']}", "hidden": True})
                         continue
+                if not msg["content"].strip() and agent is None:
+                    self.emit("notice", text="The model ended without an answer")
                 return msg["content"], count
             for call in msg["tool_calls"]:
                 count += 1
                 sig = (call["name"], json.dumps(call["args"], sort_keys=True))
-                repeats = repeats + 1 if sig == last_sig else 0
-                last_sig = sig
+                if sig != last_sig:
+                    repeats, last_sig, last_text = 0, sig, None
                 self.emit("tool", call=call, agent=agent_id)
                 if repeats >= 3:
+                    repeats += 1
                     text, ui = ("You made this exact call several times. Stop repeating it and try something else, "
                                 "or tell the user what is in the way."), {"error": True, "summary": "Repeated call skipped"}
                 else:
                     text, ui = self.run_tool(call, agent_id)
-                if repeats >= 6 or count > limit:
-                    messages.append(_tool_msg(call, text, ui))
+                    # asking again is fine while the answer changes, such as when waiting for something to finish
+                    repeats = repeats + 1 if text == last_text else 0
+                    last_text = text
+                    seen[sig, text] = seen.get((sig, text), 0) + 1
+                    if call["name"] in ("Write", "Edit") and not ui.get("error"):
+                        seen.clear()
+                    if not ui.get("error"):
+                        nudges = cuts = 0
+                messages.append(_tool_msg(call, text, ui))
+                if repeats >= 6 or max(seen.values(), default=0) >= 12 or count > limit and agent is None:
                     self._fill_missing(messages, msg)
                     raise ProviderError("Stopped because the model was going in circles. Send a message to steer it.")
-                messages.append(_tool_msg(call, text, ui))
                 self.emit("result", id=call["id"], ui=ui, agent=agent_id)
                 if agent is None:
                     self.save()
@@ -811,6 +892,40 @@ class Session:
                 return msg["content"], count
             if agent is None:
                 self._take_inbox(messages)
+            elif count >= limit and not wrapping_up:
+                wrapping_up = True  # better a partial report than losing everything the subagent found
+                self._push(messages, "You have used all your tool calls. Report what you found and what is still open.")
+
+    @staticmethod
+    def _push(messages, text):
+        """Tell the model something the user did not write."""
+        messages.append({"role": "user", "content": "[Hearth] " + text, "hidden": True})
+
+    def _pause(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end and not self.cancel.is_set():
+            time.sleep(0.05)
+
+    def _stopped_early(self, text, specs, count, agent):
+        """What to tell a model that ended its turn although the work does not look finished, or "" if it does."""
+        text = text.strip()
+        if not text:
+            # Ollama passes on an empty reply when it cannot read a tool call, and tells nobody
+            return ("Your reply arrived empty. If you made a tool call, it was lost because it was not valid JSON: inside "
+                    "strings write tabs as \\t, line breaks as \\n, quotes as \\\" and backslashes as \\\\. Send it again, or "
+                    "give your final answer if the task is done.")
+        if not specs or self.refused or text.endswith("?"):
+            return ""  # it cannot act, the user said no, or it is waiting for the user
+        if re.search(r"<tool_call>|<function=|<parameter=", text):
+            return "Your tool call was not written correctly, so it did not run. Make the call again."
+        end = " Do it now with a tool call. If you are finished or need something from the user, say that instead."
+        last = re.split(r"(?<=[.!])\s+|\n", text)[-1].strip("*_ ")
+        if last.endswith(":") or ANNOUNCES.search(last) and not WAITS.search(last):
+            return "You said what you would do next, but did not do it." + end
+        if agent is None and count and self.mode != "plan" and any(t["status"] != "completed" for t in self.todos):
+            left = "; ".join(t["content"] for t in self.todos if t["status"] != "completed")
+            return f"Your task list still has open items: {T.shorten(left, 600)}." + end
+        return ""
 
     def _take_inbox(self, messages):
         """Messages the user sent while the model was working join in after the current step."""
@@ -826,11 +941,11 @@ class Session:
     def _note_urls(self, text):
         self.known_urls.update(u.rstrip(".,;:!?)\"'>") for u in re.findall(r"https?://[^\s<>\"']+", text))
 
-    def _reply(self, provider, messages, specs, agent_id):
+    def _reply(self, provider, messages, specs, agent_id, think):
         """Stream one model reply to the window. Returns (message, stats)."""
         msg, stats, thinking_since = {"role": "assistant", "content": "", "thinking": "", "tool_calls": []}, None, None
         self.emit("begin", agent=agent_id)
-        for kind, data in provider.chat(self.model["name"], messages, specs, self.ctx, self.think, self.cancel):
+        for kind, data in provider.chat(self.model["name"], messages, specs, self.ctx, think, self.cancel):
             if kind == "think":
                 thinking_since = thinking_since or time.time()
                 msg["thinking"] += data
@@ -843,6 +958,8 @@ class Session:
                 stats = data
             if kind in ("text", "think"):
                 self.emit("delta", part=kind, text=data, agent=agent_id)
+        if stats is None and not self.cancel.is_set():
+            raise ProviderError("The model stopped in the middle of a reply.")
         return msg, stats
 
     @staticmethod
@@ -854,13 +971,19 @@ class Session:
 
     # -- context budget --------------------------------------------------
     def _estimate(self, messages, system, specs):
-        return est(system) + est(json.dumps(specs)) + sum(map(_msg_tokens, messages))
+        last_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=0)
+        # thoughts since the last message go back to the model too
+        thoughts = sum(est(m["thinking"]) for m in messages[last_user:] if m.get("thinking") and not m.get("forgot"))
+        return int((est(system) + est(json.dumps(specs)) + sum(map(_msg_tokens, messages)) + thoughts) * self.scale)
 
     def _too_full(self, messages, system, specs):
-        limit = self.ctx * 0.78
+        # keep room for a reply: about 8000 tokens, or a third of a small context
+        limit = self.ctx - max(self.ctx * 0.22, min(8192, self.ctx * 0.35))
         if self._estimate(messages, system, specs) < limit:
             return False
-        # first drop old tool output, which is usually enough
+        # first drop old thoughts and tool output, which is usually enough
+        for m in [m for m in messages if m.get("thinking")][:-2]:
+            m["forgot"] = True
         idx = [i for i, m in enumerate(messages) if m["role"] == "tool"]
         for i in idx[:-6]:
             if len(messages[i]["content"]) > 400:
@@ -868,34 +991,48 @@ class Session:
         return self._estimate(messages, system, specs) >= limit * 0.85
 
     def compact(self, messages, auto=False, agent_id=None, focus=""):
+        """Replace the conversation with a summary. Returns False if there was nothing to do or the user stopped it."""
         if len(messages) < 2:
             return False
         self.emit("notice", text="Summarizing the conversation to free up context", agent=agent_id)
         self.ext.run_hooks("PreCompact", self._hook_payload(trigger="auto" if auto else "manual"),
                            "auto" if auto else "manual")
-        parts = []
+        parts, actions = [], []
         for m in messages:
             who = {"user": "User", "assistant": "Agent", "tool": f"Result of {m.get('name')}"}.get(m["role"], m["role"])
             body = T.shorten(m.get("content") or "", 3000 if m["role"] == "tool" else 6000)
-            calls = "".join(f"\n[called {c['name']} {T.shorten(json.dumps(c['args']), 600)}]" for c in m.get("tool_calls") or [])
-            parts.append(f"{who}: {body}{calls}")
-        text = T.shorten("\n\n".join(parts), int(self.ctx * CHARS_PER_TOKEN * 0.6))
+            calls = [f"{c['name']} {T.shorten(json.dumps(c['args']), 600)}" for c in m.get("tool_calls") or []]
+            actions += calls
+            parts.append(f"{who}: {body}" + "".join(f"\n[called {c}]" for c in calls))
         ask = COMPACT_PROMPT + (f"\nPay special attention to: {focus}" if focus else "")
-        provider, summary = self.hub.providers[self.model["provider"]], ""
-        for kind, data in provider.chat(self.model["name"], [{"role": "user", "content": f"{text}\n\n---\n{ask}"}], [],
-                                        self.ctx, self.think, self.cancel):
-            if kind == "text":
-                summary += data
-        if self.cancel.is_set() or not summary.strip():
-            if auto and not self.cancel.is_set():
-                raise ProviderError("The context is full and could not be summarized. Use /clear or a larger context.")
-            return False
+        summary = ""
+        for share in (0.55, 0.3):  # the second try leaves more room
+            text = T.shorten("\n\n".join(parts), int(self.ctx * CHARS_PER_TOKEN / self.scale * share))
+            try:
+                summary = self._summarize(f"{text}\n\n---\n{ask}")
+            except ProviderError:
+                self._pause(RETRY_WAITS[1])
+            if self.cancel.is_set():
+                return False
+            if summary.strip():
+                break
+        else:  # work must not end here, so carry on with plain notes
+            said = next((m["content"] for m in reversed(messages) if m["role"] == "assistant" and m.get("content")), "")
+            summary = "No summary could be written. The latest actions were:\n" + "\n".join(
+                "- " + T.shorten(a, 200) for a in actions[-15:]) + f"\n\nLast message from the agent:\n{T.shorten(said, 2000)}"
         last = next((m["content"] for m in reversed(messages) if m["role"] == "user" and not m.get("hidden")
                      and not m.get("summary")), "")
+        # a second summary in one turn has no user message left to look at, so take the request from the first
+        last = last or next((m["request"] for m in messages if m.get("request")), "")
         tail = f"\n\nThe user's latest request, word for word:\n{T.shorten(last, 6000)}" if last else ""
-        messages[:] = [{"role": "user", "summary": True, "content":
+        if agent_id is None and self.todos:
+            tail += "\n\nTask list:\n" + "\n".join(f"- [{t['status']}] {t['content']}" for t in self.todos)
+        if agent_id is None and self.turn_files:
+            tail += "\n\nFiles changed for this request:\n" + "\n".join(f"- {p}" for p in list(self.turn_files)[-40:])
+        messages[:] = [{"role": "user", "summary": True, "request": last, "content":
                         f"[Summary of the conversation so far]\n{summary.strip()}{tail}\n\n"
-                        + ("Continue the work from here." if auto else "Wait for the next message.")}]
+                        + ("The work is not finished. Continue it from here, starting with the next step."
+                           if auto else "Wait for the next message.")}]
         if not auto:
             messages.append({"role": "assistant", "content": "Understood. I have the summary and am ready to continue."})
         self.read_files.clear()
@@ -904,6 +1041,15 @@ class Session:
             self.checkpoints.clear()
             self.push_state()
         return True
+
+    def _summarize(self, prompt):
+        text = ""
+        for kind, data in self.hub.providers[self.model["provider"]].chat(
+                self.model["name"], [{"role": "user", "content": prompt}], [], self.ctx, "off", self.cancel,
+                max_tokens=max(600, int(self.ctx * 0.2))):
+            if kind == "text":
+                text += data
+        return text
 
     # -- entry points ----------------------------------------------------
     def start(self, target, *args):
@@ -1023,7 +1169,7 @@ class Session:
                 base64.b64decode(i, validate=True)
             msg["images"] = list(images)
         self._note_urls(text)
-        self.turn_files, self.todos = {}, []
+        self.turn_files, self.todos, self.refused = {}, [], False
         self.emit("todos", todos=[])
         self.checkpoints.append({"index": len(self.messages), "files": {}})
         self.messages.append(msg)

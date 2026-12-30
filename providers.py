@@ -123,6 +123,13 @@ def _stream(base, path, body, cancel):
         conn.close()
 
 
+def _parse(line):
+    try:
+        return json.loads(line)
+    except ValueError as e:
+        raise ProviderError("The reply broke off in the middle of a line.") from e
+
+
 def new_call(name, args, call_id=None):
     if isinstance(args, str):
         try:
@@ -136,9 +143,28 @@ def new_call(name, args, call_id=None):
 _TEXT_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
 
 
-def calls_from_text(text):
+_XML_CALL = re.compile(r"(?:<tool_call>\s*)?<function=([\w.:-]+)>(.*?)</function>(?:\s*</tool_call>)?", re.S)
+_XML_ARG = re.compile(r"<parameter=([\w.-]+)>\n?(.*?)\n?</parameter>", re.S)
+
+
+def calls_from_text(text, specs=()):
     """Some local models print tool calls as text. Returns (clean_text, calls)."""
     calls = []
+    known = {t["function"]["name"]: (t["function"].get("parameters") or {}).get("properties") or {} for t in specs}
+
+    def take_xml(m):  # the way Qwen's coding models write them
+        if m.group(1) not in known:
+            return m.group(0)
+        args = {}
+        for key, value in _XML_ARG.findall(m.group(2)):
+            if known[m.group(1)].get(key, {}).get("type", "string") != "string":
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    pass
+            args[key] = value
+        calls.append(new_call(m.group(1), args))
+        return ""
 
     def take(m):
         try:
@@ -148,7 +174,7 @@ def calls_from_text(text):
         except (ValueError, KeyError, TypeError):
             return m.group(0)
 
-    clean = _TEXT_CALL.sub(take, text)
+    clean = _XML_CALL.sub(take_xml, _TEXT_CALL.sub(take, text))
     return (clean.strip(), calls) if calls else (text, [])
 
 
@@ -208,7 +234,7 @@ class Ollama:
             d = {"role": m["role"], "content": m.get("content") or ""}
             if m.get("images"):
                 d["images"] = m["images"]
-            if m.get("thinking") and i > last_user:
+            if m.get("thinking") and i > last_user and not m.get("forgot"):
                 d["thinking"] = m["thinking"]
             if m.get("tool_calls"):
                 d["tool_calls"] = [{"function": {"name": c["name"], "arguments": c["args"]}} for c in m["tool_calls"]]
@@ -219,7 +245,8 @@ class Ollama:
 
     def chat(self, model, messages, tools, ctx, think, cancel, max_tokens=None):
         body = {"model": model, "messages": self._convert(messages), "stream": True, "keep_alive": "30m",
-                "options": {"num_ctx": ctx}}
+                # say so when the context is full. Otherwise Ollama quietly drops the oldest part, and the task with it
+                "shift": False, "truncate": False, "options": {"num_ctx": ctx}}
         if max_tokens:
             body["options"]["num_predict"] = max_tokens
         if tools:
@@ -230,7 +257,7 @@ class Ollama:
         while True:
             try:
                 for line in _stream(self.base, "/api/chat", body, cancel):
-                    d = json.loads(line)
+                    d = _parse(line)
                     if d.get("error"):
                         raise ProviderError(d["error"])
                     emitted = True
@@ -312,7 +339,7 @@ class LMStudio:
             data = line[5:].strip()
             if data == b"[DONE]":
                 break
-            d = json.loads(data)
+            d = _parse(data)
             if d.get("error"):
                 raise ProviderError(str(d["error"]))
             usage = d.get("usage") or usage

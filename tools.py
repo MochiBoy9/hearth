@@ -49,7 +49,7 @@ SPECS = {s["function"]["name"]: s for s in [
          {"file_path": S("Path of the file"), "offset": N("First line, from 1"), "limit": N("How many lines")}, ["file_path"]),
     spec("Write", "Create a file or replace all of it. An existing file must be Read first. Prefer Edit for changes.",
          {"file_path": S("Path of the file"), "content": S("The complete new content")}),
-    spec("Edit", "Replace exact text in a file you have Read. old_string must match exactly (without the line numbers) "
+    spec("Edit", "Replace exact text in a file you have Read. old_string must match exactly (without line numbers such as 12|) "
                  "and appear once, unless replace_all is true.",
          {"file_path": S("Path of the file"), "old_string": S("Exact text to replace"), "new_string": S("Replacement"),
           "replace_all": {"type": "boolean", "description": "Replace every occurrence"}},
@@ -203,7 +203,7 @@ def t_read(ctx, a):
         raise ToolError(f"The file has only {len(lines)} lines.")
     out, used = [], 0
     for i, line in enumerate(lines[start - 1:start - 1 + limit], start):
-        row = f"{i}\t{line[:2000]}"
+        row = f"{i}|{line[:2000]}"  # no tab: models copy it into tool calls, where a raw tab is broken JSON
         used += len(row) + 1
         if used > ctx.max_chars and out:
             break
