@@ -52,6 +52,11 @@ class FakeModel:
     def chat(self, model, messages, tools, ctx, think, cancel, max_tokens=None):
         self.seen.append({"messages": json.loads(json.dumps(messages)), "tools": [t["function"]["name"] for t in tools]})
         step = self.script.pop(0) if self.script else "done"
+        extra = {}
+        if isinstance(step, dict):  # a reply that ends in an unusual way
+            extra, step = step, step.get("say", "")
+            if extra.get("think"):
+                yield "think", extra["think"]
         if isinstance(step, Exception):
             raise step
         if step == "hang":
@@ -63,7 +68,8 @@ class FakeModel:
         else:
             for name, args in step:
                 yield "tool", new_call(name, args)
-        yield "done", {"prompt": self.prompt_tokens, "output": 5, "tps": 50, "reason": "stop", "seconds": 0.1}
+        if extra.get("reason") != "lost":
+            yield "done", {"prompt": self.prompt_tokens, "output": 5, "tps": 50, "reason": extra.get("reason", "stop"), "seconds": 0.1}
 
 
 class Base(unittest.TestCase):
@@ -457,6 +463,151 @@ class Loop(Base):
     def test_text_tool_calls(self):
         text, calls = calls_from_text('Sure <tool_call>{"name": "Read", "arguments": {"file_path": "a"}}</tool_call>')
         self.assertEqual((text, calls[0]["name"], calls[0]["args"]), ("Sure", "Read", {"file_path": "a"}))
+
+
+class KeepsGoing(Base):
+    """Every way a turn used to end halfway, so that the user had to write "continue"."""
+    LOOK = [("Glob", {"pattern": "*"})]
+
+    def setUp(self):
+        super().setUp()
+        import engine
+        self.addCleanup(setattr, engine, "RETRY_WAITS", engine.RETRY_WAITS)
+        engine.RETRY_WAITS = (0, 0, 0, 0, 0)
+        self.s = self.session()
+
+    def ends_with(self, want, script, errors=0, **kw):
+        ev = self.play(self.s, "do the job", script, **kw)
+        self.assertEqual(self.s.messages[-1]["content"], want)
+        self.assertEqual(len([e for e in ev if e["type"] == "error"]), errors)
+        self.assertEqual(self.model.script, [])
+        return ev
+
+    def test_reply_cut_off_by_the_context(self):
+        self.ends_with("All finished.", [self.LOOK, {"say": "I was just", "reason": "length"}, "SUMMARY", self.LOOK, "All finished.", "All finished."])
+        self.assertIn("do the job", self.s.messages[0]["content"])
+
+    def test_context_used_up_by_thinking(self):
+        cut = {"think": "hmm", "reason": "length"}
+        self.ends_with("All finished.", [self.LOOK, cut, "SUMMARY", cut, "SUMMARY", self.LOOK, "</think>All finished.", "</think>All finished."])
+
+    def test_gives_up_when_nothing_fits(self):
+        cut = {"think": "hmm", "reason": "length"}
+        ev = self.play(self.s, "x", [cut] * 20)
+        self.assertTrue(any(e["type"] == "error" and "larger context" in e["text"] for e in ev))
+
+    def test_summary_that_fails(self):
+        for bad in ("", ProviderError("HTTP 500")):
+            self.s.messages = []
+            self.ends_with("All finished.", [self.LOOK, {"say": "I was", "reason": "length"}, bad, bad, self.LOOK, "All finished.", "All finished."])
+            self.assertIn("Glob", self.s.messages[0]["content"])
+            self.assertIn("do the job", self.s.messages[0]["content"])
+
+    def test_request_and_tasks_survive_two_summaries(self):
+        todo = [("TodoWrite", {"todos": [{"content": "paint it", "status": "in_progress"}]})]
+        done = [("TodoWrite", {"todos": [{"content": "paint it", "status": "completed"}]})]
+        cut = {"say": "I was", "reason": "length"}
+        self.play(self.s, "do the job", [todo, cut, "ONE", self.LOOK, cut, "TWO", done, "All finished.", "All finished."])
+        first = self.s.messages[0]["content"]
+        for part in ("TWO", "do the job", "[in_progress] paint it"):
+            self.assertIn(part, first)
+        self.assertEqual(self.s.messages[-1]["content"], "All finished.")
+
+    def test_checks_the_request_once_after_a_summary(self):
+        self.ends_with("Done.", [self.LOOK, {"say": "I was", "reason": "length"}, "SUMMARY", self.LOOK, "I read the files.",
+                                 self.LOOK, "Done."])
+        asked = [m["content"] for m in self.s.messages if "Before you end" in m["content"]]
+        self.assertEqual(len(asked), 1)
+        self.assertIn("do the job", asked[0])
+
+    def test_context_error_from_the_server(self):
+        self.ends_with("All finished.", [self.LOOK, ProviderError("request (933 tokens) exceeds the available context size (512 tokens), try increasing it (HTTP 400)"), "SUMMARY",
+                                         self.LOOK, "All finished.", "All finished."])
+
+    def test_lost_connection_and_crash(self):
+        self.ends_with("All finished.", [self.LOOK, ProviderError("Lost the connection to x"), {"say": "half", "reason": "lost"},
+                                         ProviderError("model runner has unexpectedly stopped (HTTP 500)"), self.LOOK, "All finished."])
+        self.play(self.s, "x", [ProviderError("model not found (HTTP 404)"), "not reached"])
+        self.assertEqual(self.model.script, ["not reached"])
+
+    def test_announcing_without_doing(self):
+        for text in ("I found it. Now let me edit the file.", "Next, I'll run the tests", "Here is the fix:"):
+            self.s.messages = []
+            self.ends_with("All finished.", [self.LOOK, text, self.LOOK, "All finished."])
+
+    def test_real_endings_are_left_alone(self):
+        for text in ("All finished.", "Which one do you want?", "It works. Let me know if you want more.",
+                     "I will wait for your approval.", "Done. I'll be here if something breaks."):
+            self.s.messages = []
+            self.ends_with(text, [self.LOOK, text])
+
+    def test_open_tasks(self):
+        def todo(status):
+            return [("TodoWrite", {"todos": [{"content": "paint it", "status": status}]})]
+        self.ends_with("Painted.", [todo("in_progress"), "The first part is ready.", todo("completed"), "Painted."])
+        self.ends_with("I am stuck.", [todo("pending"), "Part one.", "Part one.", "I am stuck."])  # asks twice, then accepts it
+
+    def test_a_no_from_the_user_is_final(self):
+        self.play(self.s, "x", [[("Bash", {"command": "rm a"})], "Then I will do it another way.", "not reached"], answers=[{"choice": "no"}])
+        self.assertEqual(self.model.script, ["not reached"])
+
+    def test_empty_replies_late_in_a_long_job(self):
+        self.ends_with("All finished.", [x for _ in range(4) for x in (self.LOOK, "")] + [self.LOOK, "All finished."])
+
+    def test_lost_tool_calls(self):
+        self.put(self.cwd, "a.txt", "x\ty")
+        self.ends_with("All finished.", ["", "", "", [("Read", {"file_path": "a.txt"})], "All finished."])
+        self.assertIn("\\t", self.model.seen[1]["messages"][-1]["content"])
+        self.assertTrue(self.result(self.s).startswith("1|x\ty"))
+        self.play(self.s, "x", [""] * 9)
+        self.assertEqual(len(self.model.script), 4)  # five empty replies are enough
+
+    def test_long_jobs_are_not_going_in_circles(self):
+        self.ends_with("All finished.", [[("Glob", {"pattern": f"*{i}"})] for i in range(250)] + ["All finished."])
+
+    def test_two_step_circles_end(self):
+        ev = self.play(self.s, "x", [self.LOOK, [("Glob", {"pattern": "*.py"})]] * 30)
+        self.assertTrue(any(e["type"] == "error" and "circles" in e["text"] for e in ev))
+
+    def test_calls_in_qwen_format(self):
+        call = "<tool_call>\n<function=Glob>\n<parameter=pattern>\n*\n</parameter>\n</function>\n</tool_call>"
+        self.ends_with("All finished.", ["Looking. " + call, {"think": "I should look. " + call}, "All finished."])
+        self.assertEqual(len([m for m in self.s.messages if m["role"] == "tool"]), 2)
+        specs = [{"function": {"name": "W", "parameters": {"properties": {"content": {"type": "string"}, "n": {"type": "integer"}}}}}]
+        _, calls = calls_from_text('<function=W><parameter=content>{"a": 1}</parameter><parameter=n>5</parameter></function>', specs)
+        self.assertEqual(calls[0]["args"], {"content": '{"a": 1}', "n": 5})
+        self.assertEqual(calls_from_text("<function=Other></function>", specs)[1], [])
+
+    def test_thinking_and_real_token_counts_are_budgeted(self):
+        s = self.s
+        msgs = [{"role": "user", "content": "x"}]
+        before = s._estimate(msgs, "", [])
+        msgs += [{"role": "assistant", "content": "", "thinking": "t" * 36_000}]
+        self.assertGreater(s._estimate(msgs, "", []), before + 9000)
+        self.model.prompt_tokens = 20_000
+        self.play(s, "x", ["ok"])
+        self.assertGreater(s.scale, 1.5)
+
+    def test_subagent_reports_at_its_limit(self):
+        steps = [[("Glob", {"pattern": f"*{i}"})] for i in range(100)]
+        self.play(self.s, "x", [[("Task", {"description": "d", "prompt": "p"})], *steps, "partial report", "All finished."])
+        self.assertIn("partial report", self.result(self.s))
+
+
+class OllamaClient(unittest.TestCase):
+    def test_a_full_context_is_reported(self):
+        import providers
+        real, sent = providers._stream, []
+        self.addCleanup(setattr, providers, "_stream", real)
+
+        def fake(base, path, body, cancel):
+            sent.append(body)
+            yield b'{"message": {"content": "hi"}, "done": true, "done_reason": "length", "eval_count": 3}'
+
+        providers._stream = fake
+        out = list(providers.Ollama("http://x").chat("m", [{"role": "user", "content": "a"}], [], 4096, "off", Cancel()))
+        self.assertEqual(out[-1][1]["reason"], "length")
+        self.assertEqual((sent[0]["shift"], sent[0]["truncate"]), (False, False))
 
 
 class LMStudioClient(unittest.TestCase):
