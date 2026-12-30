@@ -1,7 +1,11 @@
 """Tests for Hearth, using a scripted model instead of a real one. Run: python -m unittest -v"""
+import hashlib
+import io
 import json
 import os
 import queue
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -9,12 +13,14 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import extensions as X
 import models
 import tools as T
+import updates
 from engine import Hub
 from hearth import make_server
 from mcp_client import McpServer
@@ -521,6 +527,119 @@ class ModelDownloads(Base):
             self.assertEqual(hub.downloads.items[ref]["state"], want)
         self.assertEqual(hub.downloads.items["bad"]["status"], "disk full")
         self.assertRaises(ValueError, hub.downloads.start, "a b; rm")
+
+
+class Updates(Base):
+    def setUp(self):
+        super().setUp()
+        self.h = self.hub()
+        self.u = self.h.updates
+        self.real = updates._open
+        self.addCleanup(setattr, updates, "_open", self.real)
+        app = self.home / "app"
+        app.mkdir()
+        self.patch = type("Installed", (updates.Updater,), {"app": app})
+
+    def serve(self, tag="v99.0", parts=("Hearth.exe", "update.ps1", "version.txt", "_internal/x.dll"), **asset):
+        """Stand in for GitHub."""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for name in parts:
+                z.writestr("Hearth/" + name, name)
+        data = buf.getvalue()
+        asset = {"name": updates.ASSET, "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                 "browser_download_url": f"https://github.com/{updates.REPO}/releases/download/{tag}/{updates.ASSET}", **asset}
+
+        def fake(url, kind=""):
+            body = json.dumps({"tag_name": tag, "body": "notes", "assets": [asset]}).encode() if "api.github" in url else data
+            r = io.BytesIO(body)
+            r.headers = {"Content-Length": str(len(body))}
+            return r
+
+        updates._open = fake
+
+    def test_only_newer_releases_count(self):
+        self.assertGreater(updates.number("v2.10"), updates.number("2.9.9"))
+        self.assertEqual(updates.number("2.1"), updates.number("v2.1.0"))
+        self.assertIsNone(updates.number("nightly"))
+        for tag, state in (("v99.0", "available"), ("v" + updates.VERSION, "idle"), ("v0.1", "idle"), ("nightly", "idle")):
+            self.serve(tag)
+            self.assertEqual(self.u.check()["state"], state, tag)
+
+    def test_releases_from_elsewhere_or_without_checksum_are_ignored(self):
+        for bad in ({"browser_download_url": "https://github.com/evil/hearth/releases/download/v99/x.zip"}, {"digest": None},
+                    {"name": "other.zip"}):
+            self.serve(**bad)
+            self.assertIsNone(updates.latest(), bad)
+
+    def test_source_copies_are_not_replaced(self):
+        self.serve()
+        self.u.check()
+        self.assertRaises(ValueError, self.u.begin)
+
+    def test_download_is_checked_before_it_is_used(self):
+        self.u.__class__ = self.patch
+        self.u.install = lambda: None
+        self.serve()
+        self.u.check()
+        self.u._download_and_install()
+        self.assertEqual(self.u.state, "ready")
+        self.assertTrue((self.u.dir / "new" / "Hearth" / "Hearth.exe").exists())
+        for bad, why in (({"digest": "sha256:" + "0" * 64}, "does not match"), ({"parts": ("Hearth.exe",)}, "missing")):
+            self.u._set("idle")
+            self.serve(**bad)
+            self.u.check()
+            self.u._download_and_install()
+            self.assertEqual(self.u.state, "error")
+            self.assertIn(why, self.u.error)
+
+    def test_waits_for_running_work(self):
+        self.u.__class__ = self.patch
+        s = self.h.new_session(str(self.cwd))
+        s.busy = True
+        self.serve()
+        self.u.check()
+        self.u._download_and_install()
+        self.assertEqual(self.u.state, "ready")
+        self.assertIn("still working", self.u.error)
+        s.busy = False
+
+    def test_failed_update_is_reported(self):
+        self.put(self.u.dir, "failed.txt", "Hearth did not close.")
+        self.h.config["updates"] = False
+        self.u.start()
+        self.assertIn("did not close", self.u.info()["error"])
+        self.assertFalse(self.u.dir.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_swap_and_roll_back(self):
+        new, app = self.home / "update" / "new" / "Hearth", self.home / "app"
+        for folder, text in ((new, "new"), (app, "old")):
+            for name in ("Hearth.exe", "version.txt", "_internal/lib.dll", f"_internal/only-{text}.txt"):
+                self.put(folder, name, text)
+        self.put(app, "mine.txt", "mine")
+        shutil.copy(Path(__file__).with_name("update.ps1"), new)
+
+        def swap():
+            subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(new / "update.ps1"), "-To",
+                            str(app), "-Retries", "0", "-NoStart"], check=True, timeout=120)
+            return (app / "Hearth.exe").read_text(), (app / "_internal" / "lib.dll").read_text()
+
+        failed = self.home / "update" / "failed.txt"
+        # held open so that others can read it but not write to it: the libraries are swapped first, then this file fails
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(k32.CreateFileW(str(app / "Hearth.exe"), 0x80000000, 1, None, 3, 0, None))
+        self.assertEqual(swap(), ("old", "old"))
+        self.assertIn("Copying Hearth.exe failed", failed.read_text("utf-8-sig"))
+        self.assertTrue((app / "_internal" / "only-old.txt").exists())
+        k32.CloseHandle(handle)
+        failed.unlink()
+        self.assertEqual(swap(), ("new", "new"))
+        self.assertFalse(failed.exists())
+        self.assertFalse((app / "_internal" / "only-old.txt").exists())
+        self.assertEqual((app / "mine.txt").read_text(), "mine")
 
 
 class Server(Base):

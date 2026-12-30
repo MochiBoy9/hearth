@@ -18,6 +18,7 @@ from extensions import RULESETS, Extensions, read_json
 from mcp_client import McpError, McpServer
 from models import Downloads
 from providers import Cancel, LMStudio, Ollama, ProviderError, calls_from_text, discover, gpu_memory_gb
+from updates import Updater
 
 MODES = ("default", "acceptEdits", "plan", "bypassPermissions")
 CHARS_PER_TOKEN = 3.6
@@ -100,6 +101,7 @@ class Hub:
         self.dir = self.home / ".hearth" / "sessions"
         self.lock = threading.Lock()
         self.downloads = Downloads(self)
+        self.updates = Updater(self)
 
     @property
     def internet(self):
@@ -177,6 +179,7 @@ class Hub:
         (self.dir / f"{sid}.json").unlink(missing_ok=True)
 
     def close(self):
+        self.updates.close()
         for s in list(self.sessions.values()):
             s.close()
 

@@ -29,6 +29,9 @@ class DesktopHost:
         self.window.show()
         ctypes.windll.user32.SetForegroundWindow(wintypes.HWND(self._hwnd()))
 
+    def quit(self):
+        self.window.destroy()
+
     def flash(self):
         """Blink the taskbar button until the window is looked at, unless it already is."""
         hwnd = self._hwnd()

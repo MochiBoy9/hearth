@@ -1,0 +1,47 @@
+# Tests and builds every change. A change on main with a new VERSION in updates.py is also published as a release,
+# which is where installed copies of Hearth find their updates.
+name: Build
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write # to publish the release
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Test
+        run: python -m unittest -v
+      - name: Build
+        run: ./build.ps1
+      - name: Zip
+        run: Compress-Archive dist\Hearth Hearth-windows.zip
+      - name: Update an older copy to this build
+        run: python .github/update_test.py
+      - name: Publish
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = "v" + (Get-Content dist\Hearth\version.txt -TotalCount 1)
+          $tags = gh release list --limit 200 --json tagName --jq ".[].tagName"
+          if ($LASTEXITCODE) { throw "Could not list the releases." }
+          if ($tags -contains $tag) { "$tag is already published."; exit 0 }
+          gh release create $tag Hearth-windows.zip --target $env:GITHUB_SHA --title "Hearth $($tag.Substring(1))" --generate-notes
+          if ($LASTEXITCODE) { throw "Publishing failed." }

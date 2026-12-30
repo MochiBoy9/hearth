@@ -27,16 +27,30 @@ does anything that matters.
 
 ## Install
 
-You need Windows 10 or 11 and [Ollama](https://ollama.com/download) or LM Studio. To build Hearth you also need
-[Python](https://www.python.org/downloads/) and, for the model's shell commands, [Git for Windows](https://git-scm.com/download/win).
+You need Windows 10 or 11 and [Ollama](https://ollama.com/download) or LM Studio. For the model's shell commands you also
+need [Git for Windows](https://git-scm.com/download/win).
+
+1. Download `Hearth-windows.zip` from the [latest release](https://github.com/MochiBoy9/hearth/releases/latest).
+2. Right-click it, choose **Extract All**, and open the `Hearth` folder.
+3. Double-click `install.cmd`. Windows may warn that the publisher is unknown, because Hearth is not code-signed.
+
+This installs Hearth for your user and adds Start menu and desktop shortcuts. Uninstall it from Windows Settings like any
+other app.
+
+### Updates
+
+Hearth looks for a new release when it starts and twice a day. When there is one, a button appears at the bottom left. Click
+it to download the update, check it and restart. Your conversations and settings stay. You can switch the checks off under
+**Customize > Updates**. Versions before 2.1.0 cannot update themselves, so install a newer one over them once.
+
+### Build it yourself
+
+With [Python](https://www.python.org/downloads/) installed:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1
 powershell -ExecutionPolicy Bypass -File dist\Hearth\install.ps1
 ```
-
-The first line builds `dist\Hearth\Hearth.exe`. The second installs it for your user and adds Start menu and desktop
-shortcuts. Uninstall it from Windows Settings like any other app.
 
 To run it without building:
 
@@ -57,7 +71,7 @@ times slower, so pick a smaller context first and a smaller model second.
 
 - Your files, conversations and models stay on your computer.
 - Web searches go to [Parallel](https://parallel.ai), a free service that needs no account. It sees the search words. Model
-  searches go to Hugging Face and Ollama.
+  searches go to Hugging Face and Ollama. The update check goes to GitHub.
 - Pages from search results or your own messages open directly. Hearth asks about any other address, because a web page
   could trick a model into putting private text into one.
 - HTML previews run in a sandbox without access to Hearth or the internet.
@@ -82,10 +96,17 @@ LM Studio. LM Studio support has only been tested against a simulated server.
 | `tools.py` | Built-in tools |
 | `models.py`, `catalog.json` | Model search and downloads, recommended models |
 | `providers.py` | Ollama and LM Studio |
+| `updates.py`, `update.ps1` | Finding and installing new versions |
 | `extensions.py`, `mcp_client.py` | Claude Code files, hooks and MCP servers |
 
 Run the tests with `python -m unittest`. They use a scripted model, so no graphics card or internet is needed. See
 [CONTRIBUTING.md](CONTRIBUTING.md) for how to help.
+
+### Publishing a version
+
+Raise `VERSION` in `updates.py` and merge it to `main`. GitHub then tests it, builds it, tries the update on a real Windows
+machine and publishes the release. Every installed copy from 2.1.0 on finds it from there. Merges that leave `VERSION` alone
+publish nothing.
 
 ## License
 

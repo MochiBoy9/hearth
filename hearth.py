@@ -30,8 +30,8 @@ import models
 import tools as T
 from engine import MODES, Hub
 from extensions import NO_WINDOW, RULESETS
+from updates import VERSION
 
-VERSION = "2.0"
 HERE = Path(__file__).resolve().parent
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
        "connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
@@ -55,7 +55,7 @@ class Api:
     def boot(self, b):
         self.hub.refresh()
         return {**self.models({}), "sessions": self.hub.list_sessions(), "recent": self.hub.config.get("recent") or [],
-                "home": str(self.hub.home / "Hearth"), "downloads": self.hub.downloads.list()}
+                "home": str(self.hub.home / "Hearth"), "downloads": self.hub.downloads.list(), "update": self.hub.updates.info()}
 
     def models(self, b):
         if b.get("refresh"):
@@ -231,6 +231,19 @@ class Api:
                 break
         return self.models({})
 
+    # -- updates --
+    def update_check(self, b):
+        return self.hub.updates.check()
+
+    def update_begin(self, b):
+        self.hub.updates.begin()
+        return self.hub.updates.info()
+
+    def update_auto(self, b):
+        self.hub.config["updates"] = bool(b.get("on"))
+        self.hub.config.save()
+        return self.hub.updates.info()
+
     # -- files shown in the chat --
     def _file(self, b):
         """Only files that were put into this conversation can be opened from the window."""
@@ -318,6 +331,9 @@ class Host:
         return os.path.abspath(picked) if picked else ""
 
     def focus(self):
+        pass
+
+    def quit(self):
         pass
 
 
@@ -441,6 +457,7 @@ def make_server(hub, token, port=0):
 
     server = Server(("127.0.0.1", port), Handler)
     server.api = api
+    hub.updates.quit = lambda: api.host.quit()  # looked up late, because the window replaces the host
     return server
 
 
@@ -566,6 +583,7 @@ def main():
             threading.Event().wait()
         note.parent.mkdir(parents=True, exist_ok=True)
         note.write_text(json.dumps({"port": server.server_port, "token": token}), "utf-8")
+        hub.updates.start()
         try:
             import desktop
         except ImportError:  # running from source without pywebview
