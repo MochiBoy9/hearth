@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -74,6 +75,58 @@ def frontmatter(text):
     return meta, text[m.end():]
 
 
+class MetaCache:
+    """What the headers of skills, commands and agents say, remembered between starts. Reading hundreds of small files
+    takes seconds on a hard drive, so a file is only read again when its time or size has changed."""
+
+    def __init__(self, path):
+        self.path, self.changed, self.lock = Path(path), False, threading.Lock()
+        d = read_json(self.path)
+        self.items = d["items"] if d.get("format") == 1 and isinstance(d.get("items"), dict) else {}
+
+    def get(self, file, keep, limit=400_000):
+        """(metadata, body), where the body is shortened by keep()."""
+        try:
+            st = os.stat(file)
+        except OSError:
+            return {}, ""
+        key, stamp = f"{keep.__name__}:{file}", [st.st_mtime_ns, st.st_size]
+        hit = self.items.get(key)
+        if not hit or hit[0] != stamp:
+            meta, body = frontmatter(read_text(file, limit))
+            hit = self.items[key] = [stamp, meta, keep(body)]
+            self.changed = True
+        return hit[1], hit[2]
+
+    def save(self):
+        with self.lock:
+            if not self.changed:
+                return
+            self.changed = False
+            if len(self.items) > 5000:  # left over from projects and plugins of long ago
+                self.items = {}
+                return
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"format": 1, "items": dict(self.items)}), "utf-8")
+                os.replace(tmp, self.path)
+            except OSError:
+                pass  # only costs time at the next start
+
+
+def no_body(body):
+    return ""
+
+
+def first_line(body):
+    return body.strip().split("\n")[0][:1000]
+
+
+def whole_body(body):
+    return body
+
+
 def _scalar(v):
     v = v.strip()
     if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'":
@@ -120,9 +173,10 @@ def find_bash():
 
 
 class Extensions:
-    def __init__(self, cwd, config, home=None):
+    def __init__(self, cwd, config, home=None, cache=None):
         self.cwd = Path(cwd)
         self.home = Path(home or Path.home())
+        self.cache = cache or MetaCache(self.home / ".hearth" / "cache.json")
         self.config = config  # Hearth's own settings (a dict-like object)
         self.reload()
 
@@ -151,20 +205,21 @@ class Extensions:
         self._add_mcp("project", read_json(self.cwd / ".mcp.json").get("mcpServers"), {})
         self.rules = [{"name": f.stem, "text": read_text(f, 20_000), "path": str(f)}
                       for f in sorted((self.home / ".hearth" / "rules").glob("*.md"))]
+        self.cache.save()
 
     def _scan(self, root, prefix, source, skills=("skills",), commands=("commands",), agents=("agents",)):
         for d in skills:
             base = root / d
             found = [base / "SKILL.md"] if (base / "SKILL.md").exists() else sorted(base.glob("*/SKILL.md"))
             for f in found:
-                meta, _ = frontmatter(read_text(f, 12_000))
+                meta, _ = self.cache.get(f, no_body, 12_000)
                 name = prefix + str(meta.get("name") or f.parent.name)
                 self.skills[name] = {"name": name, "desc": _flat(meta.get("description")), "path": str(f),
                                      "source": source, "auto": _flat(meta.get("disable-model-invocation")) != "true"}
         for d in commands:
             base = root / d
             for f in [base] if base.suffix == ".md" and base.is_file() else sorted(base.glob("**/*.md")):
-                meta, body = frontmatter(read_text(f, 12_000))
+                meta, body = self.cache.get(f, first_line, 12_000)
                 name = prefix + f.stem
                 self.commands[name] = {"name": name, "path": str(f), "source": source,
                                        "desc": _flat(meta.get("description")) or _flat(body.strip().split("\n")[0]),
@@ -172,7 +227,7 @@ class Extensions:
         for d in agents:
             base = root / d
             for f in [base] if base.suffix == ".md" and base.is_file() else sorted(base.glob("*.md")):
-                meta, body = frontmatter(read_text(f))
+                meta, body = self.cache.get(f, whole_body)
                 if not meta.get("description"):
                     continue
                 name = prefix + str(meta.get("name") or f.stem)

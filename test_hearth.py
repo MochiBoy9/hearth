@@ -272,6 +272,20 @@ class Extras(Base):
         self.play(s, "/demo:fix a b", ["ok"])
         self.assertEqual(self.model.seen[-1]["messages"][-1]["content"], "Fix a then b")
 
+    def test_unchanged_files_are_not_read_again(self):
+        f = self.put(self.home, ".claude/agents/a.md", "---\nname: a\ndescription: one\n---\nBody")
+        load = lambda: X.Extensions(self.cwd, {}, self.home).agents["a"]
+        self.assertEqual((load()["desc"], load()["prompt"]), ("one", "Body"))
+        real = X.frontmatter
+        self.addCleanup(setattr, X, "frontmatter", real)
+        X.frontmatter = lambda text: self.fail("read again")
+        self.assertEqual((load()["desc"], load()["prompt"]), ("one", "Body"))
+        X.frontmatter = real
+        f.write_text("---\nname: a\ndescription: changed\n---\nNew", "utf-8")
+        self.assertEqual((load()["desc"], load()["prompt"]), ("changed", "New"))
+        (self.home / ".hearth" / "cache.json").write_text("broken")
+        self.assertEqual(load()["desc"], "changed")
+
     def test_hooks_run_only_when_trusted(self):
         self.plugin()
         s = self.session()

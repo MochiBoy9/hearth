@@ -299,15 +299,17 @@ function hello() {
 const startOllama = guard(async e => { const b = e.currentTarget; b.disabled = true; b.textContent = "Starting…"; try { Object.assign(BOOT, await api("start_ollama")); } finally { b.disabled = false; b.textContent = "Start Ollama"; } if (!S.model && BOOT.models.length) await fresh(S.cwd); else { health(); hello(); } });
 
 /* ---------- live events ---------- */
-let raf = 0;
+let raf = 0, painted = 0, cost = 0;
+// about ten times a second, and less often when a long answer takes longer to draw, to leave the processor to the model
+function soon() { if (!raf) raf = setTimeout(() => requestAnimationFrame(paint), Math.max(0, painted + Math.max(100, cost * 10) - performance.now())); }
 function paint() {
-  raf = 0; if (!LIVE) return;
+  raf = 0; if (!LIVE) return; const t0 = performance.now();
   if (LIVE.think) { if (!LIVE.t) LIVE.t = thinkStep("", 0, true); LIVE.t.text.textContent = LIVE.think; LIVE.t.text.scrollTop = 1e9; }
   if (LIVE.text.trim()) {
     if (!LIVE.el) { if (LIVE.t) { LIVE.t.running = false; } closeGroup(); LIVE.el = add(el("div", {class: "md"})); }
     LIVE.el.innerHTML = md(LIVE.text);
   }
-  down();
+  down(); painted = performance.now(); cost = painted - t0;
 }
 function dropLive() {
   if (!LIVE) return; LIVE.el && LIVE.el.remove();
@@ -317,7 +319,7 @@ function dropLive() {
 const on = {
   user(e) { S.title = e.title; S.messages.push(e.message); stick = true; dropLive(); drawMessage(e.message); title(); sessions(); },
   begin(e) { if (!e.agent) { dropLive(); LIVE = {text: "", think: ""}; } },
-  delta(e) { tokens++; if (e.agent || !LIVE) return; LIVE[e.part] += e.text; if (!raf) raf = requestAnimationFrame(paint); },
+  delta(e) { tokens++; if (e.agent || !LIVE) return; LIVE[e.part] += e.text; soon(); },
   message(e) { if (e.agent) return; dropLive(); S.messages.push(e.message); drawMessage(e.message); },
   tool(e) {
     if (!e.agent) return void toolStep(e.call, true);
@@ -384,7 +386,7 @@ function tick() {
   if (!S) return;
   $("tps").textContent = S.busy && !S.pending.length ? `${span((Date.now() - started) / 1000)}${tokens ? ", " + tokens + " tokens" : ""}` : S.stats && S.stats.tps ? S.stats.tps + " tokens/s" : "";
 }
-setInterval(tick, 500);
+setInterval(() => { if (S && S.busy) tick(); }, 1000);
 function dl() {
   const r = BOOT.downloads.filter(d => d.state === "running"), t = r.reduce((a, d) => a + d.total, 0);
   $("dl").textContent = r.length ? (t ? Math.floor(100 * r.reduce((a, d) => a + d.done, 0) / t) + "%" : "…") : "";

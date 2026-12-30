@@ -58,7 +58,7 @@ body.noside #side{display:none}
 .act>button{display:flex;align-items:center;gap:7px;padding:3px 7px 3px 0;border-radius:7px;max-width:100%}.act>button:hover{color:var(--text)}
 .act>button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .act svg{width:14px;height:14px;transition:transform .12s}.act.open>button svg,.step.open>button svg{transform:rotate(90deg)}
-.act.run>button span:first-child{background:linear-gradient(90deg,var(--dim) 35%,var(--text) 50%,var(--dim) 65%);background-size:220% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shine 1.7s linear infinite}
+.act.run>button span:first-child{background:linear-gradient(90deg,var(--dim) 35%,var(--text) 50%,var(--dim) 65%);background-size:220% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shine 1.7s steps(12) infinite}
 @keyframes shine{from{background-position:110% 0}to{background-position:-110% 0}}
 .steps{display:none;border-left:2px solid var(--line);margin:4px 0 4px 6px;padding-left:13px}.act.open>.steps{display:block}
 .step>button{display:flex;gap:7px;align-items:center;width:100%;padding:2px 0}.step>button:hover{color:var(--text)}

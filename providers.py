@@ -65,6 +65,10 @@ def _connect(base, timeout):
 def _json(base, path, body=None, timeout=5, method=None):
     conn, prefix = _connect(base, timeout)
     try:
+        if conn.host == "127.0.0.1":  # answers at once if it is there, but Windows takes two seconds to say it is not
+            conn.timeout = min(timeout, 0.5)
+            conn.connect()
+            conn.sock.settimeout(timeout)
         data = None if body is None else json.dumps(body).encode()
         conn.request(method or ("GET" if body is None else "POST"), prefix + path, data, {"Content-Type": "application/json"})
         r = conn.getresponse()
@@ -350,12 +354,23 @@ def gpu_memory_gb():
 
 def discover(providers):
     """Ask every provider for its models. Returns (models, status per provider)."""
+    found = {}
+
+    def ask(p):
+        try:
+            found[p.id] = p.models()
+        except ProviderError as e:
+            found[p.id] = e
+
+    threads = [threading.Thread(target=ask, args=(p,), daemon=True) for p in providers.values()]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
     models, status = [], {}
     for p in providers.values():
-        try:
-            found = p.models()
-            models += found
-            status[p.id] = {"ok": True, "label": p.label, "base": p.base, "count": len(found)}
-        except ProviderError as e:
-            status[p.id] = {"ok": False, "label": p.label, "base": p.base, "error": str(e)}
+        r = found.get(p.id, ProviderError("no answer"))
+        ok = isinstance(r, list)
+        models += r if ok else []
+        status[p.id] = {"ok": ok, "label": p.label, "base": p.base, **({"count": len(r)} if ok else {"error": str(r)})}
     return models, status

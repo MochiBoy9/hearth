@@ -53,7 +53,7 @@ class Api:
         return self.hub.open_session(b.get("session"))
 
     def boot(self, b):
-        self.hub.refresh()
+        self.hub.first_look()
         return {**self.models({}), "sessions": self.hub.list_sessions(), "recent": self.hub.config.get("recent") or [],
                 "home": str(self.hub.home / "Hearth"), "downloads": self.hub.downloads.list(), "update": self.hub.updates.info()}
 
@@ -417,6 +417,7 @@ def make_server(hub, token, port=0):
                 while True:
                     try:
                         batch = [q.get(timeout=2)]  # short, so a closed window is noticed quickly
+                        time.sleep(0.03)  # send a few words at a time instead of waking the window for each one
                         while not q.empty() and len(batch) < 200:
                             batch.append(q.get_nowait())
                         self.wfile.write(b"data: " + json.dumps(batch).encode() + b"\n\n")
@@ -573,6 +574,7 @@ def main():
             return 0
         except OSError:
             pass  # an older version that cannot be asked to come forward, so open a new window
+    hub.warm_up()
     token = secrets.token_urlsafe(24)
     server = make_server(hub, token, a.port)
     url = f"http://127.0.0.1:{server.server_port}/?t={token}#{quote(a.folder)}"

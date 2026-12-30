@@ -29,6 +29,17 @@ class DesktopHost:
         self.window.show()
         ctypes.windll.user32.SetForegroundWindow(wintypes.HWND(self._hwnd()))
 
+    def save_memory(self, low):
+        """Ask the browser part to give memory back while nobody is looking at it."""
+        from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel as Level
+        from System import Action
+
+        def change():
+            core = self.window.native.webview.CoreWebView2
+            if core:
+                core.MemoryUsageTargetLevel = Level.Low if low else Level.Normal
+        self.window.native.BeginInvoke(Action(change))
+
     def quit(self):
         self.window.destroy()
 
@@ -47,6 +58,9 @@ def run(server, hub, url):
     window = webview.create_window("Hearth", url, width=1360, height=900, min_size=(720, 520), text_select=True,
                                    background_color="#1e1e1c")
     host = server.api.host = DesktopHost(window)
+    window.events.minimized += lambda: host.save_memory(True)
+    window.events.restored += lambda: host.save_memory(False)
+    window.events.maximized += lambda: host.save_memory(False)
     events = queue.Queue()
 
     def watch():
