@@ -764,17 +764,19 @@ class Session:
         provider = self.hub.providers[self.model["provider"]]
         count, repeats, last_sig, last_text, stop_hook_used = 0, 0, None, None, False
         failures = cuts = nudges = 0
-        summarized = wrapping_up = False
+        summarized, wrapping_up, floor = False, False, 0
         seen = {}  # how often each call gave the same result since the last change to a file
         limit = 100 if agent else 1000
         while True:
             if agent is None:
                 system = "\n\n".join(text for _, text in self.system_parts())
             specs = self.tool_specs(agent) if self.model["tools"] and not wrapping_up else []
-            if self._too_full(messages, system, specs):
+            if self._too_full(messages, system, specs) and self._estimate(messages, system, specs) > floor:
                 summarized = self.compact(messages, auto=True, agent_id=agent_id) or summarized
                 if self.cancel.is_set():
                     return "", count
+                # where even the summary is a tight fit, wait until something was added before doing it again
+                floor = self._estimate(messages, system, specs) + self.ctx * 0.1
             guess = self._estimate(messages, system, specs)
             try:
                 # thinking is what usually eats the room, so do without it if that keeps happening
@@ -787,7 +789,7 @@ class Session:
                 if TOO_LONG.search(str(e)) and cuts < 3:
                     cuts += 1
                     if self.compact(messages, auto=True, agent_id=agent_id):
-                        summarized = True
+                        summarized, floor = True, self._estimate(messages, system, specs) + self.ctx * 0.1
                         continue
                 if TOO_LONG.search(str(e)):
                     raise ProviderError("This does not fit in the model's context, even after summarizing. Choose a larger "
@@ -830,6 +832,7 @@ class Session:
                     summarized = self.compact(messages, auto=True, agent_id=agent_id) or summarized
                     if self.cancel.is_set():
                         return msg["content"], count
+                    floor = self._estimate(messages, system, specs) + self.ctx * 0.1
                     self._push(messages, "Your last reply was cut off because the context was full. Carry on from where it "
                                          "stopped. Keep replies short, and write big files in several smaller steps.")
                     continue

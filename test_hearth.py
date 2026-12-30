@@ -554,6 +554,12 @@ class KeepsGoing(Base):
     def test_empty_replies_late_in_a_long_job(self):
         self.ends_with("All finished.", [x for _ in range(4) for x in (self.LOOK, "")] + [self.LOOK, "All finished."])
 
+    def test_a_tight_context_is_not_summarized_at_every_step(self):
+        self.s.ctx = 2048  # the instructions alone nearly fill this
+        script = [x for i in range(4) for x in ([("Glob", {"pattern": f"*{i}"})],)] + ["All finished."] * 3
+        ev = self.play(self.s, "do the job", script)
+        self.assertLessEqual(len([e for e in ev if "Summarizing" in e.get("text", "")]), 1)
+
     def test_lost_tool_calls(self):
         self.put(self.cwd, "a.txt", "x\ty")
         self.ends_with("All finished.", ["", "", "", [("Read", {"file_path": "a.txt"})], "All finished."])
